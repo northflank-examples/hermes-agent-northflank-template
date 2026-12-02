@@ -221,15 +221,29 @@ test("login rejects wrong password and cross-origin posts, accepts the right one
   assert.match(cookie, /^nf_hermes_session=v1\./);
 });
 
-test("before setup, / redirects to /setup and the setup page renders", async () => {
-  const r = await request("GET", "/", { headers: { cookie, accept: "text/html" } });
-  assert.equal(r.status, 303);
-  assert.equal(r.headers.location, "/setup");
+// Order of the sign-in buttons: the first one is what Enter submits.
+const loginChoices = async () => {
+  const body = (await request("GET", "/login")).body;
+  return [...body.matchAll(/name="next" value="([^"]+)"/g)].map((m) => m[1]);
+};
+
+test("setup is optional: / goes to the dashboard, and the setup page links back to it", async () => {
+  assert.deepEqual(await loginChoices(), ["/setup", "/"], "Quick setup is the default before setup has run");
+  const home = await request("GET", "/", { headers: { cookie, accept: "text/html" } });
+  assert.equal(home.status, 200);
+  assert.match(home.body, /^dashboard GET \/ /);
   const page = await request("GET", "/setup", { headers: { cookie } });
   assert.equal(page.status, 200);
-  assert.match(page.body, /Hermes Agent setup/);
+  assert.match(page.body, /Quick setup/);
+  assert.match(page.body, /href="\/" class="button">Open dashboard/);
   const js = await request("GET", "/setup/app.js", { headers: { cookie } });
   assert.equal(js.status, 200);
+});
+
+test("a specific destination keeps a single sign-in button", async () => {
+  const body = (await request("GET", "/login?next=%2Fchat")).body;
+  assert.match(body, /<input type="hidden" name="next" value="\/chat">/);
+  assert.equal((body.match(/type="submit"/g) || []).length, 1);
 });
 
 test("setup save refuses cross-origin requests", async () => {
@@ -265,6 +279,7 @@ test("setup save runs hermes config set + gateway restart and redacts secrets", 
   const state = JSON.parse(fs.readFileSync(path.join(home, ".northflank", "setup.json"), "utf8"));
   assert.equal(state.provider, "openrouter");
   assert.deepEqual(state.channels, ["telegram"]);
+  assert.deepEqual(await loginChoices(), ["/", "/setup"], "Open dashboard is the default once setup has run");
 });
 
 test("setup status reports which keys are present, never their values", async () => {
@@ -276,7 +291,7 @@ test("setup status reports which keys are present, never their values", async ()
   assert.doesNotMatch(r.body, /sk-or-secret-123/);
 });
 
-test("after setup, requests are proxied with loopback Host/Origin and without wrapper or forwarded headers", async () => {
+test("requests are proxied with loopback Host/Origin and without wrapper or forwarded headers", async () => {
   const r = await request("POST", "/api/echo?x=1", {
     headers: {
       cookie: `${cookie}; theirs=1`,
@@ -296,9 +311,6 @@ test("after setup, requests are proxied with loopback Host/Origin and without wr
   assert.equal(up.cookie, "theirs=1");
   assert.equal(up["x-forwarded-proto"], undefined);
   assert.equal(up["x-forwarded-for"], undefined);
-
-  const home = await request("GET", "/", { headers: { cookie } });
-  assert.equal(home.status, 200, "no /setup redirect once configured");
 });
 
 test("loopback Location headers are rewritten to relative paths", async () => {

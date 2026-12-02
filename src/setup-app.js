@@ -55,7 +55,7 @@
     sel.textContent = "";
     var skip = document.createElement("option");
     skip.value = "";
-    skip.textContent = "Skip (keep current / configure in dashboard)";
+    skip.textContent = "Don't change (set up in the dashboard)";
     sel.appendChild(skip);
     s.providers.forEach(function (p) {
       var o = document.createElement("option");
@@ -127,6 +127,7 @@
       .then(function (r) {
         if (r.ok) {
           text($("result"), r.restartOk ? "Saved. The gateway is restarting with your settings." : "Saved, but the gateway restart failed. See the log.", r.restartOk ? "ok" : "warn");
+          $("done").hidden = false;
           ["apiKey", "telegramBotToken", "discordBotToken", "slackBotToken", "slackAppToken"].forEach(function (f) { $(f).value = ""; });
         } else {
           text($("result"), r.error || "Save failed.", "err");
@@ -136,10 +137,6 @@
       })
       .catch(function (err) { text($("result"), String(err), "err"); })
       .then(function () { btn.disabled = false; });
-  });
-
-  $("skip").addEventListener("click", function () {
-    api("/setup/api/skip", {}).then(function () { location.href = "/"; });
   });
 
   $("restart").addEventListener("click", function () {

@@ -30,7 +30,9 @@ button:disabled{opacity:.6;cursor:default}
 pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;font-size:13px;white-space:pre-wrap;word-break:break-word;max-height:320px}
 a{color:var(--accent)}
 details summary{cursor:pointer;font-weight:600}
-.links a{display:inline-block;margin:4px 12px 4px 0}
+.nav{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 24px}
+a.button{display:inline-block;font-weight:600;border-radius:8px;padding:10px 16px;text-decoration:none;background:var(--accent);color:var(--accent-fg)}
+.nav a.button{background:transparent;color:var(--accent);border:1px solid var(--line)}
 .badge{display:inline-block;font-size:12px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
 `;
 
@@ -53,17 +55,26 @@ ${script ? `<script src="${script}"></script>` : ""}
 </html>`;
 }
 
-function loginPage({ next = "/", error = "" } = {}) {
+function loginPage({ next = "/", error = "", configured = false } = {}) {
+  // Without a specific destination, the sign-in buttons double as the choice
+  // between the optional setup page and the dashboard. The first button is the
+  // one Enter submits.
+  const dashboard = `<button type="submit" name="next" value="/"${configured ? "" : ' class="secondary"'}>Open dashboard</button>`;
+  const setup = `<button type="submit" name="next" value="/setup"${configured ? ' class="secondary"' : ""}>Quick setup</button>`;
+  const actions =
+    next === "/"
+      ? `<div class="row">${configured ? dashboard + setup : setup + dashboard}</div>
+  <p class="hint">Quick setup is optional: pick a model provider and chat app in one step. Everything can also be done in the dashboard.</p>`
+      : `<input type="hidden" name="next" value="${escapeHtml(next)}"><div class="row"><button type="submit">Sign in</button></div>`;
   return layout(
     "Hermes Agent: sign in",
     `<h1>Hermes Agent</h1>
 <p class="lead">Enter the <code>SETUP_PASSWORD</code> from your Northflank secret group.</p>
 <form class="card" method="post" action="/login">
   ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ""}
-  <input type="hidden" name="next" value="${escapeHtml(next)}">
   <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
-  <div class="row" style="margin-top:16px"><button type="submit">Sign in</button></div>
+  <div style="margin-top:16px">${actions}</div>
 </form>`,
   );
 }
@@ -71,21 +82,17 @@ function loginPage({ next = "/", error = "" } = {}) {
 function setupPage() {
   return layout(
     "Hermes Agent: setup",
-    `<div class="row" style="justify-content:space-between">
-  <div><h1>Hermes Agent setup</h1></div>
-  <form method="post" action="/logout"><button class="secondary" type="submit">Sign out</button></form>
-</div>
-<p class="lead">Connect a model provider and, optionally, a chat channel. Everything else is in the
-<a href="/">Hermes dashboard</a>.</p>
-
-<section class="card" aria-labelledby="status-h">
-  <h2 id="status-h">Status</h2>
-  <div id="status" class="muted">Loading…</div>
-  <div class="row" style="margin-top:12px">
-    <button class="secondary" id="restart" type="button">Restart gateway</button>
-    <a href="/">Open dashboard →</a>
+    `<nav class="nav">
+  <strong>Hermes Agent</strong>
+  <div class="row">
+    <a href="/" class="button">Open dashboard →</a>
+    <form method="post" action="/logout"><button class="secondary" type="submit">Sign out</button></form>
   </div>
-</section>
+</nav>
+
+<h1>Quick setup <span class="badge">optional</span></h1>
+<p class="lead">Connect a model provider and, if you like, a chat app. Prefer to do it yourself?
+<a href="/">Go straight to the dashboard</a>: its Models, Keys and Channels pages cover everything here and more.</p>
 
 <form id="setup-form" autocomplete="off">
 <section class="card" aria-labelledby="provider-h">
@@ -97,17 +104,16 @@ function setupPage() {
     <input id="apiKey" name="apiKey" type="password" spellcheck="false">
     <label for="model">Model <small id="model-req"></small></label>
     <input id="model" name="model" type="text" spellcheck="false">
-    <div class="hint">The model id as your provider names it. You can change it any time on the dashboard's Models page.</div>
+    <div class="hint">The model id as your provider names it. You can change it any time on the dashboard's <a href="/models">Models</a> page.</div>
   </div>
-  <p class="hint">Using Nous Portal, ChatGPT/Codex, Bedrock, Azure or a custom endpoint? Pick “Skip” and configure it on the dashboard's
-  <a href="/models">Models</a> page instead.</p>
+  <p class="hint">Nous Portal, ChatGPT/Codex, Bedrock, Azure or a custom endpoint? Set those up on the dashboard's <a href="/models">Models</a> page.</p>
 </section>
 
 <section class="card" aria-labelledby="channels-h">
-  <h2 id="channels-h">2. Chat channels <span class="badge">optional</span></h2>
+  <h2 id="channels-h">2. Chat app <span class="badge">optional</span></h2>
   <p class="muted" style="margin-top:0">Leave a field blank to keep its current value. People not on an allowlist get a pairing code you approve on the
-  dashboard's <a href="/pairing">Pairing</a> page.</p>
-  <details open><summary>Telegram</summary>
+  dashboard's <a href="/pairing">Pairing</a> page. Other apps (WhatsApp, Signal, Email, Matrix, …) are on <a href="/channels">Channels</a>.</p>
+  <details><summary>Telegram</summary>
     <div class="grid">
       <div><label for="telegramBotToken">Bot token <small data-state="TELEGRAM_BOT_TOKEN"></small></label><input id="telegramBotToken" type="password" spellcheck="false" placeholder="123456789:AA…"></div>
       <div><label for="telegramAllowedUsers">Allowed user IDs</label><input id="telegramAllowedUsers" type="text" spellcheck="false" placeholder="12345678,87654321"></div>
@@ -126,14 +132,12 @@ function setupPage() {
       <div><label for="slackAllowedUsers">Allowed user IDs</label><input id="slackAllowedUsers" type="text" spellcheck="false"></div>
     </div>
   </details>
-  <p class="hint">WhatsApp, Signal, Email, Matrix and others are on the dashboard's <a href="/channels">Channels</a> page.</p>
 </section>
 
-<section class="card" aria-labelledby="save-h">
-  <h2 id="save-h">3. Save &amp; start</h2>
+<section class="card">
   <div class="row">
     <button id="save" type="submit">Save &amp; start</button>
-    <button id="skip" class="secondary" type="button">Skip, I'll use the dashboard</button>
+    <a id="done" href="/" class="button" hidden>Open dashboard →</a>
   </div>
   <p id="result" role="status" style="margin-bottom:0"></p>
   <pre id="log" hidden></pre>
@@ -141,25 +145,19 @@ function setupPage() {
 </form>
 
 <section class="card">
-  <details id="logs-details"><summary>Logs</summary>
+  <details id="logs-details"><summary>Status &amp; logs</summary>
+    <div id="status" class="muted" style="margin-top:12px">Loading…</div>
     <div class="row" style="margin-top:12px">
+      <button class="secondary" id="restart" type="button">Restart gateway</button>
       <select id="logs-process" style="width:auto">
-        <option value="">Gateway + dashboard</option>
-        <option value="gateway">Gateway</option>
-        <option value="dashboard">Dashboard</option>
+        <option value="">Gateway + dashboard logs</option>
+        <option value="gateway">Gateway logs</option>
+        <option value="dashboard">Dashboard logs</option>
       </select>
       <button id="logs-refresh" class="secondary" type="button">Refresh</button>
     </div>
     <pre id="logs" style="margin-top:12px">Loading…</pre>
   </details>
-</section>
-
-<section class="card">
-  <h2>Hermes dashboard</h2>
-  <div class="links">
-    <a href="/chat">Chat</a><a href="/models">Models</a><a href="/env">Keys</a><a href="/channels">Channels</a>
-    <a href="/pairing">Pairing</a><a href="/skills">Skills</a><a href="/cron">Cron</a><a href="/logs">Logs</a><a href="/system">System</a>
-  </div>
 </section>`,
     { script: "/setup/app.js" },
   );
@@ -170,7 +168,7 @@ function startingPage() {
     "Hermes Agent: starting",
     `<h1>Hermes is starting…</h1>
 <p class="lead">The dashboard isn't answering yet. This page retries automatically.</p>
-<p class="muted">Still stuck after a couple of minutes? Check the service logs in Northflank, or open <a href="/setup">/setup</a>.</p>
+<p class="muted">Still stuck after a couple of minutes? Check the service logs in Northflank, or the logs on <a href="/setup">Quick setup</a>.</p>
 <script>setTimeout(function(){location.reload()},3000)</script>`,
   );
 }

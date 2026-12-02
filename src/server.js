@@ -308,14 +308,14 @@ async function handleLogin(req, res, url) {
   const next = auth.safeNext(url.searchParams.get("next"));
   if (req.method === "GET" || req.method === "HEAD") {
     if (isAuthed(req)) return redirect(res, next);
-    return sendHtml(res, 200, pages.loginPage({ next }));
+    return sendHtml(res, 200, pages.loginPage({ next, configured: Boolean(readSetupState()) }));
   }
   if (req.method !== "POST") return send(res, 405, "Method not allowed");
   if (!auth.originAllowed(req)) return send(res, 403, "Forbidden");
 
   const ip = auth.clientIp(req);
   if (limiter.blocked(ip)) {
-    return sendHtml(res, 429, pages.loginPage({ next, error: "Too many attempts. Try again in a few minutes." }));
+    return sendHtml(res, 429, pages.loginPage({ next, configured: Boolean(readSetupState()), error: "Too many attempts. Try again in a few minutes." }));
   }
   let form;
   try {
@@ -327,7 +327,7 @@ async function handleLogin(req, res, url) {
   if (!auth.passwordMatches(form.get("password"), SETUP_PASSWORD)) {
     limiter.fail(ip);
     await new Promise((r) => setTimeout(r, 400));
-    return sendHtml(res, 401, pages.loginPage({ next: target, error: "Wrong password." }));
+    return sendHtml(res, 401, pages.loginPage({ next: target, configured: Boolean(readSetupState()), error: "Wrong password." }));
   }
   limiter.reset(ip);
   redirect(res, target, { "set-cookie": auth.sessionCookie(auth.mintSession(SESSION_KEY), req) });
@@ -441,14 +441,7 @@ async function handle(req, res) {
   if (p === "/setup/api/save" && req.method === "POST") return handleSetupSave(req, res);
   if (p === "/setup/api/gateway/restart" && req.method === "POST") return handleGatewayRestart(res);
   if (p === "/setup/api/logs" && req.method === "GET") return handleLogs(res, url);
-  if (p === "/setup/api/skip" && req.method === "POST") {
-    if (!readSetupState()) writeSetupState({ configuredAt: new Date().toISOString(), provider: null, model: null, channels: [], skipped: true });
-    return sendJson(res, 200, { ok: true });
-  }
   if (p.startsWith("/setup/")) return sendJson(res, 404, { error: "not found" });
-
-  // Until setup has run once, send / to the wizard; other dashboard paths still work.
-  if (p === "/" && req.method === "GET" && !readSetupState()) return redirect(res, "/setup");
 
   return proxyHttp(req, res);
 }
