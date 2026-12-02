@@ -1,0 +1,7 @@
+.git
+.env
+.tmpdata
+node_modules
+test
+northflank-template.json
+*.md

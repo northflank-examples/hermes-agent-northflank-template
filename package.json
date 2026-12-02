@@ -1,0 +1,13 @@
+{
+  "name": "hermes-agent-northflank-template",
+  "private": true,
+  "description": "Hermes Agent packaged for Northflank with a password-protected /setup wizard",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "lint": "node --check src/server.js && node --check src/auth.js && node --check src/setup.js && node --check src/pages.js && node --check src/setup-app.js",
+    "test": "node --test"
+  }
+}
