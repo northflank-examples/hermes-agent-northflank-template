@@ -4,7 +4,6 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var state = { providers: [], keysPresent: {} };
-  var SKIP = "";
 
   function api(path, body) {
     var opts = { method: body ? "POST" : "GET", headers: {}, credentials: "same-origin" };
@@ -55,7 +54,7 @@
     var sel = $("provider");
     sel.textContent = "";
     var skip = document.createElement("option");
-    skip.value = SKIP;
+    skip.value = "";
     skip.textContent = "Skip (keep current / configure in dashboard)";
     sel.appendChild(skip);
     s.providers.forEach(function (p) {
@@ -159,7 +158,7 @@
 
   function loadLogs() {
     var which = $("logs-process").value;
-    return api("/setup/api/logs?lines=300" + (which ? "&process=" + which : "")).then(function (r) {
+    return api("/setup/api/logs" + (which ? "?process=" + which : "")).then(function (r) {
       var pre = $("logs");
       var atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
       pre.textContent = (r.lines || []).join("\n") || "(no output yet)";

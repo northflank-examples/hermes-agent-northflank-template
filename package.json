@@ -7,7 +7,7 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "lint": "node --check src/supervisor.js && node --check src/server.js && node --check src/auth.js && node --check src/setup.js && node --check src/pages.js && node --check src/setup-app.js",
+    "lint": "for f in src/*.js; do node --check \"$f\" || exit 1; done",
     "test": "node --test"
   }
 }

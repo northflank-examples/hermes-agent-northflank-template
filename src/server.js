@@ -1,25 +1,15 @@
 "use strict";
 
-// Northflank wrapper for Hermes Agent.
+// Container main process: supervises `hermes dashboard` (loopback) and
+// `hermes gateway run`, and serves $PORT:
+//   /healthz          public health probe
+//   /login, /logout   SETUP_PASSWORD login
+//   /setup, /setup/*  first-run wizard and its API
+//   everything else   proxied (HTTP + WebSocket) to the dashboard
 //
-// This is the container's main process. Northflank's env-injector is PID 1, so
-// the image's s6-overlay supervisor cannot run; instead this process starts and
-// supervises `hermes dashboard` (loopback only) and `hermes gateway run`.
-//
-// Listens on Northflank's $PORT and is the container's only public surface:
-//   /healthz            public health probe (no secrets)
-//   /login, /logout     SETUP_PASSWORD login (signed HttpOnly cookie)
-//   /setup              first-run wizard: provider, key, model, channels
-//   /setup/api/*        wizard backend (runs `hermes config set`, restarts gateway)
-//   everything else     reverse-proxied (HTTP + WebSocket) to the native Hermes
-//                       dashboard on 127.0.0.1:9119
-//
-// The Hermes dashboard runs in loopback mode: no auth of its own, and it only
-// accepts Host/Origin values naming 127.0.0.1. This wrapper is the auth boundary,
-// so it rewrites Host/Origin on the way in and enforces its own same-origin
-// check on state-changing requests and WebSocket upgrades.
-//
-// Only Node built-ins are used, so it runs on the Node already in the Hermes image.
+// The dashboard runs in loopback mode with no auth of its own and only accepts
+// Host/Origin naming 127.0.0.1, so this process is the auth boundary: it
+// rewrites Host/Origin and enforces its own same-origin checks.
 
 const http = require("node:http");
 const net = require("node:net");
@@ -44,55 +34,37 @@ const STATE_DIR = path.join(HERMES_HOME, ".northflank");
 const SETUP_FILE = path.join(STATE_DIR, "setup.json");
 const ENV_FILE = path.join(HERMES_HOME, ".env");
 
-const SUPERVISE = process.env.NF_SUPERVISE !== "0";
-
 const limiter = new auth.LoginLimiter();
 let setupBusy = false;
 
 const log = (...args) => console.log("[wrapper]", ...args);
 
-// ---------------------------------------------------------------------------
-// Hermes child processes
-
-// Environment for every Hermes process we launch. The wrapper's own secrets are
-// removed, and HERMES_DASHBOARD_PUBLIC_URL too: it would switch on Hermes's own
-// dashboard auth gate, and with no auth provider the dashboard refuses to start.
-function childEnv() {
-  const env = { ...process.env, HOME: HERMES_HOME, HERMES_GATEWAY_NO_SUPERVISE: "1" };
-  for (const k of ["SETUP_PASSWORD", "SETUP_SESSION_SECRET", "HERMES_DASHBOARD_PUBLIC_URL", "NF_SUPERVISE", "PORT"]) {
-    delete env[k];
-  }
-  return env;
-}
+// HERMES_DASHBOARD_PUBLIC_URL would enable the dashboard's own auth gate, which
+// refuses to start without an auth provider.
+const CHILD_ENV = { ...process.env, HOME: HERMES_HOME, HERMES_GATEWAY_NO_SUPERVISE: "1" };
+for (const k of ["SETUP_PASSWORD", "SETUP_SESSION_SECRET", "HERMES_DASHBOARD_PUBLIC_URL"]) delete CHILD_ENV[k];
 
 const dashboard = new Supervised({
   name: "dashboard",
   command: HERMES_BIN,
-  // Same flags as upstream's v0.23.6 s6 dashboard service, bound to loopback.
-  // (`dashboard --external-supervisor` only exists on Hermes main, not v0.23.6.
-  // Re-check flags against the pinned tag when bumping HERMES_VERSION.)
   args: ["dashboard", "--host", DASH_HOST, "--port", String(DASH_PORT), "--no-open"],
-  env: childEnv(),
+  env: CHILD_ENV,
   cwd: HERMES_HOME,
-  fatalExitCodes: [78], // EX_CONFIG: Hermes refuses this configuration; restarting won't help
+  fatalExitCodes: [78], // EX_CONFIG: restarting won't help
 });
 
 const gateway = new Supervised({
   name: "gateway",
   command: HERMES_BIN,
-  // --replace: take over from any stray gateway holding the lock for this HERMES_HOME.
-  // --external-supervisor: restart requests (dashboard button, `hermes gateway
-  //   restart`, /restart in chat) make the gateway exit so we relaunch it.
+  // --external-supervisor: restart requests make the gateway exit so we relaunch it.
   args: ["gateway", "run", "--replace", "--external-supervisor"],
-  env: childEnv(),
+  env: CHILD_ENV,
   cwd: HERMES_HOME,
   fatalExitCodes: [78],
 });
 
-// Gateway runtime files persist on the volume across containers. A stale
-// control socket is fatal at gateway startup (v0.23.4+), and upstream's s6 boot
-// step that normally clears them does not run without s6. No Hermes process
-// can be running yet when this is called, so removing them is safe.
+// Runtime files left on the volume by the previous container; a stale control
+// socket is fatal at gateway startup. Upstream clears these in its s6 boot step.
 function clearStaleGatewayFiles() {
   const names = ["gateway.pid", "gateway.lock", "gateway.sock", "processes.json"];
   const dirs = [HERMES_HOME];
@@ -100,22 +72,13 @@ function clearStaleGatewayFiles() {
     for (const d of fs.readdirSync(path.join(HERMES_HOME, "profiles"), { withFileTypes: true })) {
       if (d.isDirectory()) dirs.push(path.join(HERMES_HOME, "profiles", d.name));
     }
-  } catch {
-    // no profiles
-  }
+  } catch {}
   for (const dir of dirs) {
     for (const n of names) {
-      try {
-        fs.unlinkSync(path.join(dir, n));
-      } catch {
-        // not present
-      }
+      fs.rmSync(path.join(dir, n), { force: true });
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-// State helpers
 
 function readSetupState() {
   try {
@@ -132,9 +95,7 @@ function writeSetupState(state) {
   fs.renameSync(tmp, SETUP_FILE);
 }
 
-// Names (never values) of keys that already have a non-empty value, either in
-// $HERMES_HOME/.env or in the container environment. Lets /setup say "already
-// set; leave blank to keep".
+// Which of `names` have a non-empty value in .env or the environment (never the values).
 function configuredKeyNames(names) {
   const present = new Set();
   try {
@@ -142,20 +103,18 @@ function configuredKeyNames(names) {
       const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
       if (m && m[2].trim() && !/^(['"])\1$/.test(m[2].trim())) present.add(m[1]);
     }
-  } catch {
-    // no .env yet
-  }
+  } catch {}
   const out = {};
   for (const n of names) out[n] = present.has(n) || Boolean((process.env[n] || "").trim());
   return out;
 }
 
-function runHermes(args, secrets = []) {
+function runHermes(args, secrets) {
   return new Promise((resolve) => {
     execFile(
       HERMES_BIN,
       args,
-      { env: childEnv(), cwd: HERMES_HOME, timeout: 120_000, maxBuffer: 1024 * 1024 },
+      { env: CHILD_ENV, cwd: HERMES_HOME, timeout: 120_000, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
         const output = setup.redact(`${stdout || ""}${stderr || ""}`.trim(), secrets);
@@ -165,10 +124,10 @@ function runHermes(args, secrets = []) {
   });
 }
 
-function dashboardStatus(timeoutMs = 2500) {
+function dashboardStatus() {
   return new Promise((resolve) => {
     const req = http.get(
-      { host: DASH_HOST, port: DASH_PORT, path: "/api/status", headers: { host: DASH_AUTHORITY }, timeout: timeoutMs },
+      { host: DASH_HOST, port: DASH_PORT, path: "/api/status", headers: { host: DASH_AUTHORITY }, timeout: 2500 },
       (res) => {
         let body = "";
         res.setEncoding("utf8");
@@ -189,8 +148,15 @@ function dashboardStatus(timeoutMs = 2500) {
   });
 }
 
-// ---------------------------------------------------------------------------
-// HTTP helpers
+async function processStatus() {
+  const dash = await dashboardStatus();
+  const s = dash.status || {};
+  return {
+    dashboard: { reachable: dash.reachable, process: dashboard.status() },
+    gateway: { running: s.gateway_running ?? null, state: s.gateway_state ?? null, process: gateway.status() },
+    hermesVersion: s.version ?? null,
+  };
+}
 
 function send(res, status, body, headers = {}) {
   if (res.headersSent) return res.end();
@@ -234,9 +200,6 @@ function isAuthed(req) {
 
 const wantsHtml = (req) => String(req.headers.accept || "").includes("text/html");
 
-// ---------------------------------------------------------------------------
-// Reverse proxy to the Hermes dashboard
-
 const DROP_REQUEST_HEADERS = new Set([
   "connection",
   "keep-alive",
@@ -256,8 +219,7 @@ const DROP_REQUEST_HEADERS = new Set([
 function upstreamHeaders(req) {
   const out = {};
   for (const [name, value] of Object.entries(req.headers)) {
-    // X-Forwarded-* would be trusted by uvicorn (we connect from loopback) and
-    // make Hermes build https/public URLs for a loopback listener.
+    // uvicorn trusts X-Forwarded-* from loopback; drop them so Hermes sees a plain loopback request.
     if (DROP_REQUEST_HEADERS.has(name) || name.startsWith("x-forwarded-")) continue;
     out[name] = value;
   }
@@ -309,7 +271,7 @@ function rejectUpgrade(socket, status, reason) {
 
 function proxyUpgrade(req, socket, head) {
   socket.on("error", () => socket.destroy());
-  if (!SETUP_PASSWORD || !isAuthed(req)) return rejectUpgrade(socket, 401, "Unauthorized");
+  if (!isAuthed(req)) return rejectUpgrade(socket, 401, "Unauthorized");
   if (!auth.originAllowed(req)) return rejectUpgrade(socket, 403, "Forbidden");
 
   const upstream = net.connect(DASH_PORT, DASH_HOST);
@@ -333,19 +295,12 @@ function proxyUpgrade(req, socket, head) {
   socket.on("close", () => upstream.destroy());
 }
 
-// ---------------------------------------------------------------------------
-// Routes
-
 async function handleHealthz(res) {
-  const dash = await dashboardStatus(1500);
-  const s = dash.status || {};
   sendJson(res, 200, {
     ok: true,
     configured: Boolean(readSetupState()),
     setupPasswordSet: Boolean(SETUP_PASSWORD),
-    dashboard: { reachable: dash.reachable, process: dashboard.status() },
-    gateway: { running: s.gateway_running ?? null, state: s.gateway_state ?? null, process: gateway.status() },
-    hermesVersion: s.version ?? null,
+    ...(await processStatus()),
   });
 }
 
@@ -380,22 +335,11 @@ async function handleLogin(req, res, url) {
 
 async function handleSetupStatus(res) {
   const envNames = [...setup.PROVIDERS.map((p) => p.env), ...setup.CHANNEL_FIELDS.map((f) => f.env)];
-  const dash = await dashboardStatus();
-  const s = dash.status || {};
   sendJson(res, 200, {
     setup: readSetupState(),
     providers: setup.PROVIDERS,
-    channelFields: setup.CHANNEL_FIELDS.map(({ field, env, secret }) => ({ field, env, secret: Boolean(secret) })),
     keysPresent: configuredKeyNames(envNames),
-    dashboard: { reachable: dash.reachable, process: dashboard.status() },
-    gateway: {
-      running: s.gateway_running ?? null,
-      state: s.gateway_state ?? null,
-      platforms: s.gateway_platforms ?? null,
-      exitReason: s.gateway_exit_reason ?? null,
-      process: gateway.status(),
-    },
-    hermesVersion: s.version ?? null,
+    ...(await processStatus()),
   });
 }
 
@@ -460,9 +404,8 @@ async function handleGatewayRestart(res) {
 
 function handleLogs(res, url) {
   const which = url.searchParams.get("process");
-  const n = Math.min(Number.parseInt(url.searchParams.get("lines") || "200", 10) || 200, 400);
-  const pick = which === "dashboard" ? dashboard.logs : which === "gateway" ? gateway.logs : [...gateway.logs, ...dashboard.logs];
-  sendJson(res, 200, { lines: pick.slice(-n) });
+  const lines = which === "dashboard" ? dashboard.logs : which === "gateway" ? gateway.logs : [...gateway.logs, ...dashboard.logs];
+  sendJson(res, 200, { lines });
 }
 
 async function handle(req, res) {
@@ -504,14 +447,11 @@ async function handle(req, res) {
   }
   if (p.startsWith("/setup/")) return sendJson(res, 404, { error: "not found" });
 
-  // Until setup has run once, send the landing page to the wizard. Every
-  // other dashboard path still works (e.g. OAuth logins on the Models page).
+  // Until setup has run once, send / to the wizard; other dashboard paths still work.
   if (p === "/" && req.method === "GET" && !readSetupState()) return redirect(res, "/setup");
 
   return proxyHttp(req, res);
 }
-
-// ---------------------------------------------------------------------------
 
 const server = http.createServer((req, res) => {
   handle(req, res).catch((err) => {
@@ -521,41 +461,31 @@ const server = http.createServer((req, res) => {
   });
 });
 
-// Long-lived streams (SSE, chat) must not be cut by Node's default timeouts.
+// Don't cut long-lived streams (SSE, chat).
 server.requestTimeout = 0;
 server.headersTimeout = 60_000;
 server.keepAliveTimeout = 65_000;
 server.on("upgrade", proxyUpgrade);
 
-if (require.main === module) {
-  server.listen(PORT, "0.0.0.0", () => {
-    log(`listening on :${PORT}, proxying to the Hermes dashboard at ${DASH_AUTHORITY}`);
-    log(`HERMES_HOME=${HERMES_HOME}, setup ${readSetupState() ? "complete" : "not run yet (open /setup)"}`);
-    if (!SETUP_PASSWORD) log("WARNING: SETUP_PASSWORD is not set. Everything except /healthz returns 503.");
-    if (!process.env.SETUP_SESSION_SECRET) log("note: SETUP_SESSION_SECRET is not set; login sessions are derived from SETUP_PASSWORD alone.");
-  });
+server.listen(PORT, "0.0.0.0", () => {
+  log(`listening on :${PORT}, proxying to the Hermes dashboard at ${DASH_AUTHORITY}`);
+  log(`HERMES_HOME=${HERMES_HOME}, setup ${readSetupState() ? "complete" : "not run yet (open /setup)"}`);
+  if (!SETUP_PASSWORD) log("WARNING: SETUP_PASSWORD is not set. Everything except /healthz returns 503.");
+});
 
-  if (SUPERVISE) {
-    clearStaleGatewayFiles();
-    dashboard.start();
-    gateway.start();
-  } else {
-    log("NF_SUPERVISE=0: not starting the Hermes dashboard or gateway");
-  }
+clearStaleGatewayFiles();
+dashboard.start();
+gateway.start();
 
-  let shuttingDown = false;
-  const shutdown = async (signal) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    log(`${signal} received; stopping Hermes`);
-    server.close();
-    const hardExit = setTimeout(() => process.exit(0), 25_000);
-    hardExit.unref();
-    await Promise.all([gateway.stop(20_000), dashboard.stop(10_000)]);
-    process.exit(0);
-  };
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
-}
-
-module.exports = { server, upstreamHeaders, downstreamHeaders, configuredKeyNames, childEnv };
+let shuttingDown = false;
+const shutdown = async (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`${signal} received; stopping Hermes`);
+  server.close();
+  setTimeout(() => process.exit(0), 25_000).unref();
+  await Promise.all([gateway.stop(20_000), dashboard.stop(10_000)]);
+  process.exit(0);
+};
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

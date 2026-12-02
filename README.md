@@ -11,16 +11,13 @@ This repo packages **[Hermes Agent](https://github.com/NousResearch/hermes-agent
 
 ## How it works (high level)
 
-- The image is built on the official `nousresearch/hermes-agent` image. Its entrypoint runs a root bootstrap (volume ownership, first-boot config), then starts the wrapper as the unprivileged `hermes` user.
-- The wrapper (`src/`, Node built-ins only) is the container's main process.
-  - It starts `hermes dashboard` and `hermes gateway run`, and restarts either one if it exits, with backoff.
-  - On Northflank the platform's env-injector is PID 1, so the image's own supervisor (s6-overlay, which requires PID 1) can't run. That's why the wrapper supervises.
-- The wrapper listens on `$PORT` (8080), the only public surface.
-  - `/healthz` is public, so Northflank can probe it.
-  - Everything else needs `SETUP_PASSWORD`. Signing in sets a session cookie.
-  - `/setup` saves settings with `hermes config set`, then restarts the gateway. Keys go to `/opt/data/.env`; the model goes to `/opt/data/config.yaml`.
-  - `/setup` also shows status and recent gateway and dashboard logs. Those logs also stream to the Northflank service logs.
-  - All other paths are reverse-proxied, including WebSockets, to the Hermes dashboard, which listens only on `127.0.0.1:9119`.
+- The image is the official `nousresearch/hermes-agent` image plus a small Node wrapper (`src/`, built-ins only). The image's entrypoint does its root bootstrap, then runs the wrapper as the `hermes` user.
+- The wrapper starts `hermes dashboard` and `hermes gateway run` and restarts them if they exit. (The image's own supervisor, s6, needs PID 1, which on Northflank is the platform's env-injector.)
+- The wrapper serves `$PORT` (8080), the only public surface:
+  - `/healthz` is public, for Northflank's probes.
+  - Everything else needs `SETUP_PASSWORD`.
+  - `/setup` saves settings with `hermes config set` (keys to `/opt/data/.env`, model to `/opt/data/config.yaml`), restarts the gateway, and shows status and logs.
+  - Everything else is proxied, including WebSockets, to the dashboard on `127.0.0.1:9119`.
 - Until `/setup` has been run once, `/` redirects to `/setup`.
 
 ```
@@ -34,12 +31,11 @@ Northflank service (1 instance, volume at /opt/data)
 ## Northflank deploy instructions
 
 1. Create an [account on Northflank](https://app.northflank.com/signup).
-2. Deploy the Hermes Agent stack from Northflank.
-3. Click **Deploy stack** and wait for the build and deployment to finish.
-4. Open the **hermes-secrets** secret group in the new project and copy `SETUP_PASSWORD`.
-5. Visit `https://p01--hermes-agent--xxxx.code.run/setup` and sign in with that password.
-6. Choose a provider, paste your API key, optionally add a chat channel, and click **Save & start**.
-7. Visit `https://p01--hermes-agent--xxxx.code.run/` to chat, or message your bot.
+2. Deploy the Hermes Agent stack and wait for the build and deployment to finish.
+3. Open the **hermes-secrets** secret group in the new project and copy `SETUP_PASSWORD`.
+4. Visit `https://p01--hermes-agent--xxxx.code.run/setup` and sign in with that password.
+5. Choose a provider, paste your API key, optionally add a chat channel, and click **Save & start**.
+6. Visit `https://p01--hermes-agent--xxxx.code.run/` to chat, or message your bot.
 
 To change the password, edit `SETUP_PASSWORD` in the secret group and restart the service. Changing it signs everyone out.
 
@@ -89,11 +85,16 @@ Port `8642` speaks the OpenAI Chat Completions API. It is private by default; ot
 
 ## Upgrading Hermes
 
-1. Change `ARG HERMES_VERSION` in the `Dockerfile` (see the [tags](https://hub.docker.com/r/nousresearch/hermes-agent/tags)).
-2. Commit; Northflank rebuilds and redeploys.
+The Hermes version is pinned with `ARG HERMES_VERSION` in the `Dockerfile` and kept current automatically:
 
-Before upgrading:
-- Read the upstream release notes. An older image refuses a newer config schema, so downgrades can fail.
+- **Bump Hermes version** (`.github/workflows/bump-hermes-version.yml`) runs daily. When Docker Hub's `stable` tag points to a newer `vX.Y.Z`, it updates the Dockerfile, builds the image, runs `scripts/smoke-test.sh`, and opens (or updates) a PR with the result. A failing smoke test is flagged in the PR title.
+- To pin a specific version, run the workflow manually with the `version` input (e.g. `v0.24.0`).
+- **CI** (`.github/workflows/ci.yml`) runs the unit tests and the smoke test on every push to `main` and every PR.
+
+The smoke test runs the container with `docker run --init`, so the entrypoint isn't PID 1, just like on Northflank. It passes when login works, the dashboard is reachable through the proxy, and neither Hermes process is crash-looping. Run it locally with `scripts/smoke-test.sh [vX.Y.Z]`.
+
+Before merging a bump:
+- Read the upstream release notes. An older image refuses a newer config schema, so rolling back can fail.
 - Take a volume backup in Northflank (**Volumes → hermes-data → Backups**).
 
 The dashboard's "Update Hermes" button does nothing in a container; the image is immutable.
@@ -113,17 +114,16 @@ docker run --rm -p 8080:8080 \
 
 On macOS, use a named volume as above, not a bind mount: SQLite's WAL mode can corrupt databases on virtiofs bind mounts.
 
-Wrapper tests (no Docker needed):
+Tests:
 
 ```bash
-npm test
+npm test                 # wrapper unit + end-to-end tests (no Docker needed)
+scripts/smoke-test.sh    # builds the image and boots it like Northflank does
 ```
 
 ## Security notes
 
-- The Hermes dashboard runs in loopback mode with no login of its own. The wrapper's `SETUP_PASSWORD` login is the only boundary. It refuses:
-  - cross-origin POSTs and WebSocket upgrades,
-  - and anything without a valid session cookie.
+- The dashboard has no login of its own; the wrapper's `SETUP_PASSWORD` login is the only boundary. It refuses requests without a valid session cookie, and cross-origin POSTs and WebSocket upgrades.
 - The agent can run shell commands as the `hermes` user, the same user that can read the container's environment and `/opt/data/.env`. Anyone the agent will obey (people you've paired, anyone with dashboard access) should be treated as having full access to the container. Keep allowlists tight.
 - Run one instance only. Two gateways must never share a data directory; the ReadWriteOnce volume enforces this.
 

@@ -1,16 +1,13 @@
 "use strict";
 
-// Login session + request-origin helpers for the wrapper. No dependencies, so
-// they are unit-testable outside the container.
+// Login session and request-origin helpers.
 
 const crypto = require("node:crypto");
 
 const COOKIE_NAME = "nf_hermes_session";
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
-// Session key: HMAC(SETUP_SESSION_SECRET, SETUP_PASSWORD). Changing either
-// value signs everyone out. SETUP_SESSION_SECRET is optional. Without it,
-// sessions still survive restarts, but are derived from the password alone.
+// Changing SETUP_PASSWORD or SETUP_SESSION_SECRET signs everyone out.
 function sessionKey(password, secret) {
   return crypto
     .createHmac("sha256", `nf-hermes-session:${secret || ""}`)
@@ -41,7 +38,7 @@ function verifySession(key, token, nowSeconds = Math.floor(Date.now() / 1000)) {
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
-// Constant-time password check (hash both sides so lengths always match).
+// Constant-time compare; hashing first makes the lengths equal.
 function passwordMatches(candidate, password) {
   const a = crypto.createHash("sha256").update(String(candidate ?? "")).digest();
   const b = crypto.createHash("sha256").update(String(password ?? "")).digest();
@@ -60,18 +57,17 @@ function parseCookies(header) {
   return out;
 }
 
-// Cookie header without our session cookie, so it never reaches Hermes.
-function stripCookie(header, name = COOKIE_NAME) {
+function stripCookie(header) {
   return String(header || "")
     .split(";")
     .map((p) => p.trim())
-    .filter((p) => p && !p.startsWith(`${name}=`))
+    .filter((p) => p && !p.startsWith(`${COOKIE_NAME}=`))
     .join("; ");
 }
 
 function isHttps(req) {
   const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
-  return proto === "https" || Boolean(req.socket && req.socket.encrypted);
+  return proto === "https" || Boolean(req.socket?.encrypted);
 }
 
 function sessionCookie(value, req, maxAge = SESSION_TTL_SECONDS) {
@@ -84,18 +80,14 @@ function clearedCookie(req) {
   return sessionCookie("", req, 0);
 }
 
-// The public host the browser addressed (Northflank's edge keeps Host intact,
-// but honour X-Forwarded-Host if a proxy in front rewrote it).
 function publicHost(req) {
   const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
   return (fwd || String(req.headers.host || "")).toLowerCase();
 }
 
-// Same-origin check for state-changing requests and WebSocket upgrades. We
-// strip Hermes's own Origin guard when proxying (it only knows its loopback
-// address), so this replaces it. A missing Origin header is allowed: browsers
-// always send one on cross-origin POSTs and WebSocket handshakes, so only
-// non-browser clients (curl) omit it, and they still need the session cookie.
+// Replaces the dashboard's own Origin guard, which the proxy bypasses. A missing
+// Origin is allowed: browsers always send one cross-origin, and non-browser
+// clients still need the session cookie.
 function originAllowed(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
@@ -110,7 +102,6 @@ function originAllowed(req) {
   return url.host.toLowerCase() === publicHost(req);
 }
 
-// Post-login redirect target: same-origin relative paths only.
 function safeNext(next) {
   const p = String(next || "/");
   if (!p.startsWith("/") || p.startsWith("//") || p.includes("\\")) return "/";
@@ -119,7 +110,7 @@ function safeNext(next) {
   return p;
 }
 
-// Small in-memory brute-force brake for /login, keyed by client IP.
+// Brute-force brake for /login, keyed by client IP.
 class LoginLimiter {
   constructor({ max = 10, windowMs = 15 * 60 * 1000 } = {}) {
     this.max = max;
@@ -147,7 +138,7 @@ class LoginLimiter {
 
 function clientIp(req) {
   const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  return fwd || (req.socket && req.socket.remoteAddress) || "unknown";
+  return fwd || req.socket?.remoteAddress || "unknown";
 }
 
 module.exports = {
@@ -161,7 +152,6 @@ module.exports = {
   stripCookie,
   sessionCookie,
   clearedCookie,
-  publicHost,
   originAllowed,
   safeNext,
   LoginLimiter,

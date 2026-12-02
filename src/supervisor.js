@@ -1,31 +1,16 @@
 "use strict";
 
-// Minimal process supervisor for the Hermes dashboard and gateway.
-//
-// Northflank's env-injector is PID 1, so the image's s6-overlay /init cannot
-// run (it requires PID 1) and nothing upstream supervises Hermes. This keeps
-// each child running: restart on exit with exponential backoff, stream its
-// output to our stdout (Northflank logs) with a prefix, and keep recent lines
-// in memory for /setup.
+// Keeps a child process running with exponential backoff, prefixes its output
+// into our stdout, and keeps recent lines for /setup. Needed because
+// Northflank's env-injector is PID 1, so the image's s6-overlay can't run.
 
 const { spawn } = require("node:child_process");
 
 const MAX_LOG_LINES = 400;
+const MAX_BACKOFF_MS = 30_000;
+const STABLE_AFTER_MS = 60_000; // uptime after which backoff resets
 
 class Supervised {
-  /**
-   * @param {object} opts
-   * @param {string} opts.name        log prefix and status key
-   * @param {string} opts.command     executable
-   * @param {string[]} opts.args
-   * @param {object} opts.env
-   * @param {string} [opts.cwd]
-   * @param {number[]} [opts.fatalExitCodes]  exit codes that mean "do not restart"
-   * @param {number} [opts.minBackoffMs]
-   * @param {number} [opts.maxBackoffMs]
-   * @param {number} [opts.stableAfterMs]     uptime after which backoff resets
-   * @param {(line: string) => void} [opts.output]
-   */
   constructor(opts) {
     this.name = opts.name;
     this.command = opts.command;
@@ -34,8 +19,6 @@ class Supervised {
     this.cwd = opts.cwd;
     this.fatalExitCodes = new Set(opts.fatalExitCodes || []);
     this.minBackoffMs = opts.minBackoffMs ?? 1000;
-    this.maxBackoffMs = opts.maxBackoffMs ?? 30_000;
-    this.stableAfterMs = opts.stableAfterMs ?? 60_000;
     this.output = opts.output || ((line) => process.stdout.write(`${line}\n`));
 
     this.proc = null;
@@ -88,19 +71,17 @@ class Supervised {
   spawnNow() {
     this.restartTimer = null;
     if (!this.wanted) return;
-    let child;
-    try {
-      child = spawn(this.command, this.args, { env: this.env, cwd: this.cwd, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (err) {
-      this.log(`failed to start: ${err.message}`);
-      return this.scheduleRestart();
-    }
+    const child = spawn(this.command, this.args, { env: this.env, cwd: this.cwd, stdio: ["ignore", "pipe", "pipe"] });
     this.proc = child;
     this.startedAt = Date.now();
     this.log(`started (pid ${child.pid}): ${this.command} ${this.args.join(" ")}`);
     this.pipe(child.stdout);
     this.pipe(child.stderr);
-    child.on("error", (err) => this.log(`process error: ${err.message}`));
+    child.on("error", (err) => {
+      this.log(`process error: ${err.message}`);
+      // A failed spawn (e.g. ENOENT) may never emit "exit".
+      if (child.pid === undefined) this.onExit(child, null, null);
+    });
     child.on("exit", (code, signal) => this.onExit(child, code, signal));
   }
 
@@ -109,7 +90,7 @@ class Supervised {
     const uptime = Date.now() - (this.startedAt || Date.now());
     this.proc = null;
     this.startedAt = null;
-    this.lastExit = { code, signal, at: new Date().toISOString(), uptimeMs: uptime };
+    this.lastExit = { code, signal };
     this.log(`exited (${signal ? `signal ${signal}` : `code ${code}`}) after ${Math.round(uptime / 1000)}s`);
     const waiters = this.exitWaiters.splice(0);
     waiters.forEach((resolve) => resolve());
@@ -121,20 +102,20 @@ class Supervised {
       this.log(`NOT restarting: ${this.fatal}`);
       return;
     }
-    if (uptime >= this.stableAfterMs) this.backoffMs = this.minBackoffMs;
+    if (uptime >= STABLE_AFTER_MS) this.backoffMs = this.minBackoffMs;
     this.scheduleRestart();
   }
 
   scheduleRestart() {
     const delay = this.backoffMs;
-    this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
+    this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS);
     this.restarts += 1;
     this.log(`restarting in ${Math.round(delay / 1000)}s`);
     this.restartTimer = setTimeout(() => this.spawnNow(), delay);
-    this.restartTimer.unref?.();
+    this.restartTimer.unref();
   }
 
-  // Stop the child; resolves once it has exited (SIGKILL after graceMs).
+  // Resolves once the child has exited (SIGKILL after graceMs).
   stop(graceMs = 15_000) {
     this.wanted = false;
     if (this.restartTimer) {
@@ -146,13 +127,12 @@ class Supervised {
     return new Promise((resolve) => {
       this.exitWaiters.push(resolve);
       child.kill("SIGTERM");
-      const t = setTimeout(() => {
+      setTimeout(() => {
         if (this.proc === child) {
           this.log(`did not exit after ${graceMs / 1000}s; sending SIGKILL`);
           child.kill("SIGKILL");
         }
-      }, graceMs);
-      t.unref?.();
+      }, graceMs).unref();
     });
   }
 

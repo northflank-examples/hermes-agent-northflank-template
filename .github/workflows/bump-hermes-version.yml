@@ -1,0 +1,96 @@
+name: Bump Hermes version
+
+on:
+  schedule:
+    - cron: "17 8 * * *" # daily 08:17 UTC
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Pin a specific tag (e.g. v0.24.0). Leave empty for the latest stable."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bump-hermes-version
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Update ARG HERMES_VERSION if a newer stable exists
+        id: bump
+        run: node scripts/bump-hermes-version.mjs
+        env:
+          VERSION: ${{ inputs.version }}
+
+      - name: Unit tests
+        if: steps.bump.outputs.changed == 'true'
+        run: npm test
+
+      # PRs opened with GITHUB_TOKEN don't trigger other workflows, so the new
+      # version is smoke-tested here and the result goes into the PR body.
+      - name: Smoke test the new image
+        id: smoke
+        if: steps.bump.outputs.changed == 'true'
+        continue-on-error: true
+        run: scripts/smoke-test.sh 2>&1 | tee smoke.log
+
+      - name: Write PR body
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          CURRENT: ${{ steps.bump.outputs.current }}
+          LATEST: ${{ steps.bump.outputs.latest }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "Bumps Hermes Agent from \`$CURRENT\` to \`$LATEST\` (\`ARG HERMES_VERSION\` in the Dockerfile)."
+            echo
+            echo "Release notes: https://github.com/NousResearch/hermes-agent/releases/tag/$LATEST"
+            echo
+            if [ "$SMOKE" = "success" ]; then
+              echo "**Smoke test passed.** The image built and booted the way it does on Northflank: the wrapper's login works, the dashboard is reachable through the proxy, and the dashboard and gateway stayed up."
+            else
+              echo "**Smoke test failed.** Don't merge until the wrapper is updated for this version. Check the CLI flags in \`src/server.js\` first. [Run logs]($RUN_URL)"
+              echo
+              echo '<details><summary>Last 60 lines</summary>'
+              echo
+              echo '```'
+              tail -n 60 smoke.log
+              echo '```'
+              echo '</details>'
+            fi
+            echo
+            echo "Before merging, read the release notes for config or storage changes. An older image refuses a newer config schema, so take a volume backup before deploying."
+          } > "$RUNNER_TEMP/pr-body.md"
+
+      - name: Open or update PR
+        if: steps.bump.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          add-paths: Dockerfile
+          branch: chore/bump-hermes-version
+          delete-branch: true
+          commit-message: "chore: bump Hermes Agent to ${{ steps.bump.outputs.latest }}"
+          title: "chore: bump Hermes Agent to ${{ steps.bump.outputs.latest }}${{ steps.smoke.outcome != 'success' && ' (smoke test failing)' || '' }}"
+          body-path: ${{ runner.temp }}/pr-body.md
+          labels: |
+            automated
+            dependencies
+
+      - name: Fail the run if the smoke test failed
+        if: steps.smoke.outcome == 'failure'
+        run: exit 1

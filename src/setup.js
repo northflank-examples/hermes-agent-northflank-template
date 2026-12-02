@@ -1,12 +1,8 @@
 "use strict";
 
-// What /setup can configure, and how each field maps onto `hermes config set`.
-// UPPER_SNAKE keys go to $HERMES_HOME/.env; dotted keys go to config.yaml.
-
-// Provider ids and key env vars come from Hermes's provider registry
-// (hermes_cli/auth.py). Anything not listed here (OAuth providers like Nous
-// Portal or ChatGPT, Bedrock, custom endpoints) is configured in the Hermes
-// dashboard's Models / Keys pages.
+// Maps /setup fields onto `hermes config set` (UPPER_SNAKE keys go to .env,
+// dotted keys to config.yaml). Provider ids and env vars match Hermes's
+// provider registry; anything else is configured in the dashboard.
 const PROVIDERS = [
   { id: "openrouter", label: "OpenRouter", env: "OPENROUTER_API_KEY", model: "anthropic/claude-sonnet-4.5", modelOptional: true },
   { id: "anthropic", label: "Anthropic", env: "ANTHROPIC_API_KEY", model: "claude-sonnet-4-5" },
@@ -20,7 +16,7 @@ const PROVIDERS = [
   { id: "ai-gateway", label: "Vercel AI Gateway", env: "AI_GATEWAY_API_KEY", model: "" },
 ];
 
-// Optional channel fields. Blank means "leave whatever is configured".
+// Blank means "keep the current value".
 const CHANNEL_FIELDS = [
   { field: "telegramBotToken", env: "TELEGRAM_BOT_TOKEN", secret: true },
   { field: "telegramAllowedUsers", env: "TELEGRAM_ALLOWED_USERS" },
@@ -44,9 +40,7 @@ function clean(value, name) {
   return v;
 }
 
-// Validates a /setup payload and returns the `hermes config set` argument
-// lists to run (in order), the secret values to redact from output, and a
-// non-secret summary to persist.
+// Returns the config-set commands to run, secrets to redact, and a non-secret summary.
 function planSetup(body) {
   if (!body || typeof body !== "object") throw new SetupError("invalid request body");
 
@@ -66,8 +60,7 @@ function planSetup(body) {
       commands.push([provider.env, apiKey]);
       secrets.push(apiKey);
     }
-    // Setting model.provider also drops a stale model.base_url (Hermes's
-    // provider-switch route guard), so no base_url handling is needed here.
+    // Hermes clears a stale model.base_url when model.provider changes.
     commands.push(["model.provider", provider.id]);
     if (model) commands.push(["model.default", model]);
     summary.provider = provider.id;

@@ -190,4 +190,4 @@ function setupAppJs() {
   return appJsCache;
 }
 
-module.exports = { escapeHtml, loginPage, setupPage, startingPage, noPasswordPage, setupAppJs };
+module.exports = { loginPage, setupPage, startingPage, noPasswordPage, setupAppJs };
