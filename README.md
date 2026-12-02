@@ -30,7 +30,7 @@ Northflank service (1 instance, volume at /opt/data)
 ## Northflank deploy instructions
 
 1. Create an [account on Northflank](https://app.northflank.com/signup).
-2. Deploy the Hermes Agent stack, or import `northflank-template.json` under **Templates → Create template**.
+2. Deploy the Hermes Agent stack from Northflank.
 3. Click **Deploy stack** and wait for the build and deployment to finish.
 4. Open the **hermes-secrets** secret group in the new project and copy `SETUP_PASSWORD`.
 5. Visit `https://p01--hermes-agent--xxxx.code.run/setup` and sign in with that password.

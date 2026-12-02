@@ -26,15 +26,19 @@ ENV HERMES_DASHBOARD=1 \
     HERMES_DASHBOARD_PORT=9119 \
     PORT=8080
 
+# No RUN steps on purpose: a RUN makes BuildKit unpack the multi-GB base image
+# into a snapshot, which exhausts build ephemeral storage. COPY-only layers are
+# stacked on the base without unpacking it. COPY keeps git's file modes
+# (files 0644, dirs 0755, `run` 0755), all root-owned and readable by hermes.
+
 # Wrapper code (Node built-ins only; uses the Node runtime shipped in the image).
 COPY src/ /opt/northflank/src/
 
 # Register the wrapper as an s6 longrun next to upstream's dashboard service.
-COPY docker/s6-rc.d/northflank-wrapper/ /etc/s6-overlay/s6-rc.d/northflank-wrapper/
-RUN chmod -R a+rX,go-w /opt/northflank /etc/s6-overlay/s6-rc.d/northflank-wrapper && \
-    chmod 0755 /etc/s6-overlay/s6-rc.d/northflank-wrapper/run && \
-    touch /etc/s6-overlay/s6-rc.d/user/contents.d/northflank-wrapper && \
-    node --check /opt/northflank/src/server.js
+# This merges into the existing tree: it adds the northflank-wrapper service
+# dir and the empty user/contents.d/northflank-wrapper file, which puts the
+# service in the "user" bundle so s6 starts it at boot.
+COPY docker/s6-rc.d/ /etc/s6-overlay/s6-rc.d/
 
 # 8080: wrapper (public).
 # 8642: gateway's OpenAI-compatible API server (bearer-key protected; private
