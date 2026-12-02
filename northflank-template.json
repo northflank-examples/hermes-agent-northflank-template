@@ -1,7 +1,7 @@
 {
   "apiVersion": "v1.2",
   "name": "Hermes Agent",
-  "description": "Deploy Hermes Agent by Nous Research: a self-improving AI agent with a password-protected setup wizard and web dashboard, a messaging gateway (Telegram, Discord, Slack, ...) and persistent memory on a Northflank volume.",
+  "description": "Hermes Agent by Nous Research: a self-improving AI agent with a /setup wizard, web dashboard, Telegram/Discord/Slack gateway and persistent memory.",
   "arguments": {
     "PROJECT_NAME": "hermes-agent",
     "REGION": "europe-west",
@@ -132,8 +132,7 @@
                       "initialDelaySeconds": 120,
                       "periodSeconds": 30,
                       "timeoutSeconds": 5,
-                      "failureThreshold": 5,
-                      "successThreshold": 1
+                      "failureThreshold": 5
                     }
                   ],
                   "runtimeEnvironment": {},
