@@ -87,7 +87,7 @@ Port `8642` speaks the OpenAI Chat Completions API. It is private by default; ot
 
 The Hermes version is pinned with `ARG HERMES_VERSION` in the `Dockerfile` and kept current automatically:
 
-- **Bump Hermes version** (`.github/workflows/bump-hermes-version.yml`) runs daily. When Docker Hub's `stable` tag points to a newer `vX.Y.Z`, it updates the Dockerfile, builds the image, runs `scripts/smoke-test.sh`, and opens (or updates) a PR with the result. A failing smoke test is flagged in the PR title.
+- **Bump Hermes version** (`.github/workflows/bump-hermes-version.yml`) runs weekly (Mondays). When Docker Hub's `stable` tag points to a newer `vX.Y.Z`, it updates the Dockerfile, builds the image, runs `scripts/smoke-test.sh`, and opens (or updates) a PR with the result. A failing smoke test is flagged in the PR title.
 - To pin a specific version, run the workflow manually with the `version` input (e.g. `v0.24.0`).
 - **CI** (`.github/workflows/ci.yml`) runs the unit tests and the smoke test on every push to `main` and every PR.
 
