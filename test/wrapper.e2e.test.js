@@ -179,7 +179,7 @@ test("boot clears stale gateway files and starts dashboard + gateway without wra
   const calls = readCalls();
   const dash = calls.find((c) => c.args[0] === "dashboard");
   const gw = calls.find((c) => c.args[0] === "gateway");
-  assert.deepEqual(dash.args, ["dashboard", "--host", "127.0.0.1", "--port", String(dashPort), "--no-open", "--external-supervisor"]);
+  assert.deepEqual(dash.args, ["dashboard", "--host", "127.0.0.1", "--port", String(dashPort), "--no-open"]);
   assert.deepEqual(gw.args, ["gateway", "run", "--replace", "--external-supervisor"]);
   assert.equal(dash.sawPassword, false);
   assert.equal(gw.sawPassword, false);

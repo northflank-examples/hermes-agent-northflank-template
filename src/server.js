@@ -68,8 +68,10 @@ function childEnv() {
 const dashboard = new Supervised({
   name: "dashboard",
   command: HERMES_BIN,
-  // Same flags as upstream's s6 dashboard service, but bound to loopback.
-  args: ["dashboard", "--host", DASH_HOST, "--port", String(DASH_PORT), "--no-open", "--external-supervisor"],
+  // Same flags as upstream's v0.23.6 s6 dashboard service, bound to loopback.
+  // (`dashboard --external-supervisor` only exists on Hermes main, not v0.23.6.
+  // Re-check flags against the pinned tag when bumping HERMES_VERSION.)
+  args: ["dashboard", "--host", DASH_HOST, "--port", String(DASH_PORT), "--no-open"],
   env: childEnv(),
   cwd: HERMES_HOME,
   fatalExitCodes: [78], // EX_CONFIG: Hermes refuses this configuration; restarting won't help
