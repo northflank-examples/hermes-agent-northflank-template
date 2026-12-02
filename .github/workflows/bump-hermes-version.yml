@@ -45,7 +45,7 @@ jobs:
         id: smoke
         if: steps.bump.outputs.changed == 'true'
         continue-on-error: true
-        run: scripts/smoke-test.sh 2>&1 | tee smoke.log
+        run: bash scripts/smoke-test.sh 2>&1 | tee smoke.log
 
       - name: Write PR body
         if: steps.bump.outputs.changed == 'true'
