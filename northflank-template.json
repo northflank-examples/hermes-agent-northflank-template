@@ -81,8 +81,12 @@
                     "dockerfile": {
                       "buildEngine": "buildkit",
                       "dockerFilePath": "/Dockerfile",
-                      "dockerWorkDir": "/",
-                      "useCache": true
+                      "dockerWorkDir": "/"
+                    },
+                    "storage": {
+                      "ephemeralStorage": {
+                        "storageSize": 32768
+                      }
                     }
                   },
                   "buildArguments": {},
