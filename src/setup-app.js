@@ -28,10 +28,13 @@
     el.textContent = "";
     var lines = [];
     var g = s.gateway || {};
-    var gw = !s.dashboard.reachable ? ["Dashboard starting…", "warn"]
-      : g.running ? ["Gateway running" + (g.state ? " (" + g.state + ")" : ""), "ok"]
-      : ["Gateway not running" + (g.state ? " (" + g.state + ")" : "") + (g.exitReason ? ": " + g.exitReason : ""), "warn"];
-    lines.push(gw);
+    var gp = g.process || {};
+    var dp = (s.dashboard && s.dashboard.process) || {};
+    if (gp.fatal) lines.push(["Gateway stopped: " + gp.fatal, "err"]);
+    else if (gp.running) lines.push(["Gateway running" + (g.state ? " (" + g.state + ")" : "") + (gp.restarts ? ", " + gp.restarts + " restart(s)" : ""), "ok"]);
+    else lines.push(["Gateway not running" + (gp.lastExit ? " (last exit " + (gp.lastExit.signal || gp.lastExit.code) + "), restarting…" : ""), "warn"]);
+    if (dp.fatal) lines.push(["Dashboard stopped: " + dp.fatal, "err"]);
+    else if (!s.dashboard.reachable) lines.push(["Dashboard starting…", "warn"]);
     if (s.hermesVersion) lines.push(["Hermes " + s.hermesVersion, "muted"]);
     if (s.setup) {
       var parts = [];
@@ -154,9 +157,23 @@
       .then(function () { btn.disabled = false; });
   });
 
+  function loadLogs() {
+    var which = $("logs-process").value;
+    return api("/setup/api/logs?lines=300" + (which ? "&process=" + which : "")).then(function (r) {
+      var pre = $("logs");
+      var atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
+      pre.textContent = (r.lines || []).join("\n") || "(no output yet)";
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    });
+  }
+  $("logs-process").addEventListener("change", function () { loadLogs().catch(function () {}); });
+  $("logs-refresh").addEventListener("click", function () { loadLogs().catch(function () {}); });
+
   load().then(function (s) {
     renderProviders(s);
     renderKeyStates();
   }).catch(function (err) { text($("status"), String(err), "err"); });
+  loadLogs().catch(function () {});
   setInterval(function () { load().catch(function () {}); }, 15000);
+  setInterval(function () { if (!$("logs-details").open) return; loadLogs().catch(function () {}); }, 5000);
 })();

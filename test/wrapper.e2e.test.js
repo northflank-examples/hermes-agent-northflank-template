@@ -69,9 +69,24 @@ test.before(async () => {
   const fakeHermes = path.join(home, "fake-hermes.js");
   fs.writeFileSync(
     fakeHermes,
-    `#!${process.execPath}\nrequire("fs").appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconsole.log("ok " + process.argv.slice(2).join(" "));\n`,
+    [
+      `#!${process.execPath}`,
+      `const args = process.argv.slice(2);`,
+      `require("fs").appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify({ args, sawPassword: "SETUP_PASSWORD" in process.env, home: process.env.HOME }) + "\\n");`,
+      `if (args[0] === "dashboard" || (args[0] === "gateway" && args[1] === "run")) {`,
+      `  console.log("fake " + args[0] + " up");`,
+      `  setInterval(() => {}, 1000);`,
+      `  process.on("SIGTERM", () => process.exit(0));`,
+      `} else {`,
+      `  console.log("ok " + args.join(" "));`,
+      `}`,
+    ].join("\n") + "\n",
     { mode: 0o755 },
   );
+
+  // Stale runtime files from a "previous container" must be cleared at boot.
+  fs.writeFileSync(path.join(home, "gateway.pid"), "12345");
+  fs.writeFileSync(path.join(home, "gateway.sock"), "");
 
   dashPort = await freePort();
   wrapperPort = await freePort();
@@ -139,6 +154,37 @@ test.after(() => {
 });
 
 let cookie = "";
+const readCalls = () => {
+  try {
+    return fs.readFileSync(argsLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+};
+// Child processes log their arguments asynchronously after spawn; poll for it.
+async function waitFor(predicate, timeoutMs = 5000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return predicate();
+}
+const gatewayRuns = () => readCalls().filter((c) => c.args[0] === "gateway").length;
+
+test("boot clears stale gateway files and starts dashboard + gateway without wrapper secrets", async () => {
+  await waitFor(() => readCalls().filter((c) => ["dashboard", "gateway"].includes(c.args[0])).length >= 2);
+  assert.equal(fs.existsSync(path.join(home, "gateway.pid")), false);
+  assert.equal(fs.existsSync(path.join(home, "gateway.sock")), false);
+  const calls = readCalls();
+  const dash = calls.find((c) => c.args[0] === "dashboard");
+  const gw = calls.find((c) => c.args[0] === "gateway");
+  assert.deepEqual(dash.args, ["dashboard", "--host", "127.0.0.1", "--port", String(dashPort), "--no-open", "--external-supervisor"]);
+  assert.deepEqual(gw.args, ["gateway", "run", "--replace", "--external-supervisor"]);
+  assert.equal(dash.sawPassword, false);
+  assert.equal(gw.sawPassword, false);
+  assert.equal(gw.home, home);
+});
 const ORIGIN = () => `http://127.0.0.1:${wrapperPort}`;
 
 test("healthz is public and reports dashboard + gateway", async () => {
@@ -148,6 +194,7 @@ test("healthz is public and reports dashboard + gateway", async () => {
   assert.equal(j.configured, false);
   assert.equal(j.dashboard.reachable, true);
   assert.equal(j.gateway.running, true);
+  assert.equal(typeof j.gateway.process.restarts, "number");
   assert.equal(j.hermesVersion, "0.0.test");
 });
 
@@ -204,13 +251,17 @@ test("setup save runs hermes config set + gateway restart and redacts secrets", 
   assert.equal(j.restartOk, true);
   assert.doesNotMatch(j.log, /sk-or-secret-123|123:AAsecret/);
 
-  const calls = fs.readFileSync(argsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.deepEqual(calls, [
-    ["config", "set", "OPENROUTER_API_KEY", "sk-or-secret-123"],
-    ["config", "set", "model.provider", "openrouter"],
-    ["config", "set", "TELEGRAM_BOT_TOKEN", "123:AAsecret"],
-    ["gateway", "restart"],
-  ]);
+  const calls = readCalls();
+  assert.deepEqual(
+    calls.filter((c) => c.args[0] === "config").map((c) => c.args),
+    [
+      ["config", "set", "OPENROUTER_API_KEY", "sk-or-secret-123"],
+      ["config", "set", "model.provider", "openrouter"],
+      ["config", "set", "TELEGRAM_BOT_TOKEN", "123:AAsecret"],
+    ],
+  );
+  // Started once at boot, then relaunched by the save.
+  assert.ok(await waitFor(() => gatewayRuns() === 2), `gateway runs: ${gatewayRuns()}`);
   const state = JSON.parse(fs.readFileSync(path.join(home, ".northflank", "setup.json"), "utf8"));
   assert.equal(state.provider, "openrouter");
   assert.deepEqual(state.channels, ["telegram"]);
@@ -267,6 +318,16 @@ test("WebSocket upgrades: refused without login or cross-origin, proxied otherwi
   assert.equal(up.headers.host, `127.0.0.1:${dashPort}`);
   assert.equal(up.headers.origin, `http://127.0.0.1:${dashPort}`);
   assert.equal(up.headers.cookie, undefined);
+});
+
+test("gateway restart endpoint relaunches the gateway; logs endpoint returns its output", async () => {
+  const before = gatewayRuns();
+  const r = await request("POST", "/setup/api/gateway/restart", { headers: { cookie, origin: ORIGIN() } });
+  assert.equal(r.status, 200, r.body);
+  assert.ok(await waitFor(() => gatewayRuns() === before + 1), `gateway runs: ${gatewayRuns()}`);
+  await waitFor(() => false, 300);
+  const logs = JSON.parse((await request("GET", "/setup/api/logs?process=gateway", { headers: { cookie } })).body);
+  assert.ok(logs.lines.some((l) => l.includes("[gateway] fake gateway up")));
 });
 
 test("logout clears the session cookie", async () => {

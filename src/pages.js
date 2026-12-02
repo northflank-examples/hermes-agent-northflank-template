@@ -141,6 +141,20 @@ function setupPage() {
 </form>
 
 <section class="card">
+  <details id="logs-details"><summary>Logs</summary>
+    <div class="row" style="margin-top:12px">
+      <select id="logs-process" style="width:auto">
+        <option value="">Gateway + dashboard</option>
+        <option value="gateway">Gateway</option>
+        <option value="dashboard">Dashboard</option>
+      </select>
+      <button id="logs-refresh" class="secondary" type="button">Refresh</button>
+    </div>
+    <pre id="logs" style="margin-top:12px">Loading…</pre>
+  </details>
+</section>
+
+<section class="card">
   <h2>Hermes dashboard</h2>
   <div class="links">
     <a href="/chat">Chat</a><a href="/models">Models</a><a href="/env">Keys</a><a href="/channels">Channels</a>

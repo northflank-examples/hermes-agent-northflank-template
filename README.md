@@ -11,20 +11,24 @@ This repo packages **[Hermes Agent](https://github.com/NousResearch/hermes-agent
 
 ## How it works (high level)
 
-- The image is built on the official `nousresearch/hermes-agent` image. Its process supervisor (s6) runs the Hermes gateway and dashboard and restarts them if they crash.
-- A small wrapper web server (`src/`, Node built-ins only) listens on `$PORT` (8080). It is the only public surface.
+- The image is built on the official `nousresearch/hermes-agent` image. Its entrypoint runs a root bootstrap (volume ownership, first-boot config), then starts the wrapper as the unprivileged `hermes` user.
+- The wrapper (`src/`, Node built-ins only) is the container's main process.
+  - It starts `hermes dashboard` and `hermes gateway run`, and restarts either one if it exits, with backoff.
+  - On Northflank the platform's env-injector is PID 1, so the image's own supervisor (s6-overlay, which requires PID 1) can't run. That's why the wrapper supervises.
+- The wrapper listens on `$PORT` (8080), the only public surface.
   - `/healthz` is public, so Northflank can probe it.
   - Everything else needs `SETUP_PASSWORD`. Signing in sets a session cookie.
-  - `/setup` saves settings with `hermes config set` and restarts the gateway. Keys go to `/opt/data/.env`; the model goes to `/opt/data/config.yaml`.
+  - `/setup` saves settings with `hermes config set`, then restarts the gateway. Keys go to `/opt/data/.env`; the model goes to `/opt/data/config.yaml`.
+  - `/setup` also shows status and recent gateway and dashboard logs. Those logs also stream to the Northflank service logs.
   - All other paths are reverse-proxied, including WebSockets, to the Hermes dashboard, which listens only on `127.0.0.1:9119`.
 - Until `/setup` has been run once, `/` redirects to `/setup`.
 
 ```
 Northflank service (1 instance, volume at /opt/data)
-└── s6-overlay /init (PID 1)
-    ├── northflank-wrapper   0.0.0.0:8080   ← public port "web" (/setup, /healthz, proxy)
-    ├── hermes dashboard     127.0.0.1:9119 (loopback only, reached through the wrapper)
-    └── hermes gateway       messaging adapters; API server 0.0.0.0:8642 ← private port "api"
+└── env-injector (PID 1, Northflank)
+    └── node src/server.js   0.0.0.0:8080   ← public port "web" (/setup, /healthz, proxy)
+        ├── hermes dashboard 127.0.0.1:9119 (loopback only, reached through the wrapper)
+        └── hermes gateway   messaging adapters; API server 0.0.0.0:8642 ← private port "api"
 ```
 
 ## Northflank deploy instructions

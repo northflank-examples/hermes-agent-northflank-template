@@ -2,6 +2,10 @@
 
 // Northflank wrapper for Hermes Agent.
 //
+// This is the container's main process. Northflank's env-injector is PID 1, so
+// the image's s6-overlay supervisor cannot run; instead this process starts and
+// supervises `hermes dashboard` (loopback only) and `hermes gateway run`.
+//
 // Listens on Northflank's $PORT and is the container's only public surface:
 //   /healthz            public health probe (no secrets)
 //   /login, /logout     SETUP_PASSWORD login (signed HttpOnly cookie)
@@ -26,6 +30,7 @@ const { execFile } = require("node:child_process");
 const auth = require("./auth");
 const setup = require("./setup");
 const pages = require("./pages");
+const { Supervised } = require("./supervisor");
 
 const PORT = Number.parseInt(process.env.PORT || "8080", 10);
 const SETUP_PASSWORD = (process.env.SETUP_PASSWORD || "").trim();
@@ -39,10 +44,73 @@ const STATE_DIR = path.join(HERMES_HOME, ".northflank");
 const SETUP_FILE = path.join(STATE_DIR, "setup.json");
 const ENV_FILE = path.join(HERMES_HOME, ".env");
 
+const SUPERVISE = process.env.NF_SUPERVISE !== "0";
+
 const limiter = new auth.LoginLimiter();
 let setupBusy = false;
 
 const log = (...args) => console.log("[wrapper]", ...args);
+
+// ---------------------------------------------------------------------------
+// Hermes child processes
+
+// Environment for every Hermes process we launch. The wrapper's own secrets are
+// removed, and HERMES_DASHBOARD_PUBLIC_URL too: it would switch on Hermes's own
+// dashboard auth gate, and with no auth provider the dashboard refuses to start.
+function childEnv() {
+  const env = { ...process.env, HOME: HERMES_HOME, HERMES_GATEWAY_NO_SUPERVISE: "1" };
+  for (const k of ["SETUP_PASSWORD", "SETUP_SESSION_SECRET", "HERMES_DASHBOARD_PUBLIC_URL", "NF_SUPERVISE", "PORT"]) {
+    delete env[k];
+  }
+  return env;
+}
+
+const dashboard = new Supervised({
+  name: "dashboard",
+  command: HERMES_BIN,
+  // Same flags as upstream's s6 dashboard service, but bound to loopback.
+  args: ["dashboard", "--host", DASH_HOST, "--port", String(DASH_PORT), "--no-open", "--external-supervisor"],
+  env: childEnv(),
+  cwd: HERMES_HOME,
+  fatalExitCodes: [78], // EX_CONFIG: Hermes refuses this configuration; restarting won't help
+});
+
+const gateway = new Supervised({
+  name: "gateway",
+  command: HERMES_BIN,
+  // --replace: take over from any stray gateway holding the lock for this HERMES_HOME.
+  // --external-supervisor: restart requests (dashboard button, `hermes gateway
+  //   restart`, /restart in chat) make the gateway exit so we relaunch it.
+  args: ["gateway", "run", "--replace", "--external-supervisor"],
+  env: childEnv(),
+  cwd: HERMES_HOME,
+  fatalExitCodes: [78],
+});
+
+// Gateway runtime files persist on the volume across containers. A stale
+// control socket is fatal at gateway startup (v0.23.4+), and upstream's s6 boot
+// step that normally clears them does not run without s6. No Hermes process
+// can be running yet when this is called, so removing them is safe.
+function clearStaleGatewayFiles() {
+  const names = ["gateway.pid", "gateway.lock", "gateway.sock", "processes.json"];
+  const dirs = [HERMES_HOME];
+  try {
+    for (const d of fs.readdirSync(path.join(HERMES_HOME, "profiles"), { withFileTypes: true })) {
+      if (d.isDirectory()) dirs.push(path.join(HERMES_HOME, "profiles", d.name));
+    }
+  } catch {
+    // no profiles
+  }
+  for (const dir of dirs) {
+    for (const n of names) {
+      try {
+        fs.unlinkSync(path.join(dir, n));
+      } catch {
+        // not present
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // State helpers
@@ -85,7 +153,7 @@ function runHermes(args, secrets = []) {
     execFile(
       HERMES_BIN,
       args,
-      { env: { ...process.env, HOME: HERMES_HOME }, cwd: HERMES_HOME, timeout: 120_000, maxBuffer: 1024 * 1024 },
+      { env: childEnv(), cwd: HERMES_HOME, timeout: 120_000, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
         const output = setup.redact(`${stdout || ""}${stderr || ""}`.trim(), secrets);
@@ -273,8 +341,8 @@ async function handleHealthz(res) {
     ok: true,
     configured: Boolean(readSetupState()),
     setupPasswordSet: Boolean(SETUP_PASSWORD),
-    dashboard: { reachable: dash.reachable },
-    gateway: { running: s.gateway_running ?? null, state: s.gateway_state ?? null },
+    dashboard: { reachable: dash.reachable, process: dashboard.status() },
+    gateway: { running: s.gateway_running ?? null, state: s.gateway_state ?? null, process: gateway.status() },
     hermesVersion: s.version ?? null,
   });
 }
@@ -317,12 +385,13 @@ async function handleSetupStatus(res) {
     providers: setup.PROVIDERS,
     channelFields: setup.CHANNEL_FIELDS.map(({ field, env, secret }) => ({ field, env, secret: Boolean(secret) })),
     keysPresent: configuredKeyNames(envNames),
-    dashboard: { reachable: dash.reachable },
+    dashboard: { reachable: dash.reachable, process: dashboard.status() },
     gateway: {
       running: s.gateway_running ?? null,
       state: s.gateway_state ?? null,
       platforms: s.gateway_platforms ?? null,
       exitReason: s.gateway_exit_reason ?? null,
+      process: gateway.status(),
     },
     hermesVersion: s.version ?? null,
   });
@@ -367,12 +436,11 @@ async function handleSetupSave(req, res) {
       channels: [...new Set([...(prev.channels || []), ...plan.summary.channels])],
     });
 
-    logLines.push("$ hermes gateway restart");
-    const r = await runHermes(["gateway", "restart"]);
-    if (r.output) logLines.push(r.output);
-    const restartOk = r.code === 0;
-    if (!restartOk) logLines.push(`(exit ${r.code}): use "Restart gateway" or the dashboard's System page`);
-    log(`setup saved (provider=${plan.summary.provider ?? "unchanged"}, restart=${restartOk ? "ok" : "failed"})`);
+    logLines.push("Restarting the gateway with the new settings…");
+    await gateway.restart();
+    const restartOk = gateway.status().running;
+    logLines.push(restartOk ? `Gateway started (pid ${gateway.status().pid}).` : "Gateway failed to start; see Logs below.");
+    log(`setup saved (provider=${plan.summary.provider ?? "unchanged"}, gateway ${restartOk ? "restarted" : "not running"})`);
     sendJson(res, 200, { ok: true, restartOk, log: logLines.join("\n") });
   } finally {
     setupBusy = false;
@@ -380,8 +448,19 @@ async function handleSetupSave(req, res) {
 }
 
 async function handleGatewayRestart(res) {
-  const r = await runHermes(["gateway", "restart"]);
-  sendJson(res, r.code === 0 ? 200 : 500, { ok: r.code === 0, log: r.output });
+  await gateway.restart();
+  const st = gateway.status();
+  sendJson(res, st.running ? 200 : 500, {
+    ok: st.running,
+    log: st.running ? `Gateway restarted (pid ${st.pid}).` : "Gateway failed to start; see Logs.",
+  });
+}
+
+function handleLogs(res, url) {
+  const which = url.searchParams.get("process");
+  const n = Math.min(Number.parseInt(url.searchParams.get("lines") || "200", 10) || 200, 400);
+  const pick = which === "dashboard" ? dashboard.logs : which === "gateway" ? gateway.logs : [...gateway.logs, ...dashboard.logs];
+  sendJson(res, 200, { lines: pick.slice(-n) });
 }
 
 async function handle(req, res) {
@@ -416,6 +495,7 @@ async function handle(req, res) {
   if (p === "/setup/api/status" && req.method === "GET") return handleSetupStatus(res);
   if (p === "/setup/api/save" && req.method === "POST") return handleSetupSave(req, res);
   if (p === "/setup/api/gateway/restart" && req.method === "POST") return handleGatewayRestart(res);
+  if (p === "/setup/api/logs" && req.method === "GET") return handleLogs(res, url);
   if (p === "/setup/api/skip" && req.method === "POST") {
     if (!readSetupState()) writeSetupState({ configuredAt: new Date().toISOString(), provider: null, model: null, channels: [], skipped: true });
     return sendJson(res, 200, { ok: true });
@@ -452,12 +532,28 @@ if (require.main === module) {
     if (!SETUP_PASSWORD) log("WARNING: SETUP_PASSWORD is not set. Everything except /healthz returns 503.");
     if (!process.env.SETUP_SESSION_SECRET) log("note: SETUP_SESSION_SECRET is not set; login sessions are derived from SETUP_PASSWORD alone.");
   });
-  const shutdown = () => {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+
+  if (SUPERVISE) {
+    clearStaleGatewayFiles();
+    dashboard.start();
+    gateway.start();
+  } else {
+    log("NF_SUPERVISE=0: not starting the Hermes dashboard or gateway");
+  }
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`${signal} received; stopping Hermes`);
+    server.close();
+    const hardExit = setTimeout(() => process.exit(0), 25_000);
+    hardExit.unref();
+    await Promise.all([gateway.stop(20_000), dashboard.stop(10_000)]);
+    process.exit(0);
   };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-module.exports = { server, upstreamHeaders, downstreamHeaders, configuredKeyNames };
+module.exports = { server, upstreamHeaders, downstreamHeaders, configuredKeyNames, childEnv };
