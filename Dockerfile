@@ -3,7 +3,7 @@
 #
 # HERMES_VERSION is bumped by .github/workflows/bump-hermes-version.yml, which
 # opens a PR with a smoke test of the new image.
-ARG HERMES_VERSION=v0.23.6
+ARG HERMES_VERSION=v1.0.4
 FROM nousresearch/hermes-agent:${HERMES_VERSION}
 
 # HERMES_DASHBOARD stays unset: where s6 does run (local `docker run`), it would
